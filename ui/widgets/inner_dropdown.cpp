@@ -6,37 +6,57 @@
 //
 #include "ui/widgets/inner_dropdown.h"
 
+#include "ui/widgets/scroll_area.h"
+#include "ui/widgets/shadow.h"
 #include "ui/effects/panel_animation.h"
 #include "ui/image/image_prepare.h"
 #include "ui/ui_utility.h"
-#include "ui/widgets/scroll_area.h"
-#include "ui/widgets/shadow.h"
 
 namespace Ui {
 
-InnerDropdown::InnerDropdown(QWidget *parent, const style::InnerDropdown &st)
-	: RpWidget(parent), _st(st), _roundRect(st::innerDropdownRadius, _st.bg), _hideTimer([=] { hideAnimated(); }),
-	  _scroll(this, _st.scroll) {
-	_scroll->scrolls() | rpl::on_next([=] { scrolled(); }, lifetime());
+InnerDropdown::InnerDropdown(
+	QWidget *parent,
+	const style::InnerDropdown &st)
+: RpWidget(parent)
+, _st(st)
+, _roundRect(st::innerDropdownRadius, _st.bg)
+, _boxShadow(_st.animation.shadow)
+, _hideTimer([=] { hideAnimated(); })
+, _scroll(this, _st.scroll) {
+	_scroll->scrolls(
+	) | rpl::on_next([=] {
+		scrolled();
+	}, lifetime());
 
 	hide();
 
-	shownValue() | rpl::filter([](bool shown) { return shown; }) | rpl::take(1) |
-		rpl::map(
-			[=]
-			{
-				// We can't invoke this before the window is created.
-				// So instead we start handling them on the first show().
-				return macWindowDeactivateEvents();
-			}) |
-		rpl::flatten_latest() | rpl::filter([=] { return !isHidden(); }) |
-		rpl::on_next([=] { leaveEvent(nullptr); }, lifetime());
+	shownValue(
+	) | rpl::filter([](bool shown) {
+		return shown;
+	}) | rpl::take(1) | rpl::map([=] {
+		// We can't invoke this before the window is created.
+		// So instead we start handling them on the first show().
+		return macWindowDeactivateEvents();
+	}) | rpl::flatten_latest(
+	) | rpl::filter([=] {
+		return !isHidden();
+	}) | rpl::on_next([=] {
+		leaveEvent(nullptr);
+	}, lifetime());
 }
 
-QPointer<RpWidget> InnerDropdown::doSetOwnedWidget(object_ptr<RpWidget> widget) {
+QPointer<RpWidget> InnerDropdown::doSetOwnedWidget(
+		object_ptr<RpWidget> widget) {
 	auto result = QPointer<RpWidget>(widget);
-	widget->heightValue() | rpl::skip(1) | rpl::on_next([=] { resizeToContent(); }, widget->lifetime());
-	auto container = _scroll->setOwnedWidget(object_ptr<Container>(_scroll, std::move(widget), _st));
+	widget->heightValue(
+	) | rpl::skip(1) | rpl::on_next([=] {
+		resizeToContent();
+	}, widget->lifetime());
+	auto container = _scroll->setOwnedWidget(
+		object_ptr<Container>(
+			_scroll,
+			std::move(widget),
+			_st));
 	container->resizeToWidth(_scroll->width());
 	container->moveToLeft(0, 0);
 	container->show();
@@ -52,7 +72,7 @@ void InnerDropdown::setMaxHeight(int newMaxHeight) {
 void InnerDropdown::resizeToContent() {
 	auto newWidth = _st.padding.left() + _st.scrollMargin.left() + _st.scrollMargin.right() + _st.padding.right();
 	auto newHeight = _st.padding.top() + _st.scrollMargin.top() + _st.scrollMargin.bottom() + _st.padding.bottom();
-	if (auto widget = static_cast<Container *>(_scroll->widget())) {
+	if (auto widget = static_cast<Container*>(_scroll->widget())) {
 		widget->resizeToContent();
 		newWidth += widget->width();
 		newHeight += widget->height();
@@ -68,15 +88,16 @@ void InnerDropdown::resizeToContent() {
 }
 
 void InnerDropdown::resizeEvent(QResizeEvent *e) {
-	_scroll->setGeometry(rect().marginsRemoved(_st.padding).marginsRemoved(_st.scrollMargin));
-	if (auto widget = static_cast<RpWidget *>(_scroll->widget())) {
+	_scroll->setGeometry(
+		rect().marginsRemoved(_st.padding).marginsRemoved(_st.scrollMargin));
+	if (auto widget = static_cast<RpWidget*>(_scroll->widget())) {
 		widget->resizeToWidth(_scroll->width());
 		scrolled();
 	}
 }
 
 void InnerDropdown::scrolled() {
-	if (auto widget = static_cast<RpWidget *>(_scroll->widget())) {
+	if (auto widget = static_cast<RpWidget*>(_scroll->widget())) {
 		int visibleTop = _scroll->scrollTop();
 		int visibleBottom = visibleTop + _scroll->height();
 		widget->setVisibleTopBottom(visibleTop, visibleBottom);
@@ -105,7 +126,7 @@ void InnerDropdown::paintEvent(QPaintEvent *e) {
 	} else {
 		if (!_cache.isNull()) _cache = QPixmap();
 		const auto inner = rect().marginsRemoved(_st.padding);
-		Shadow::paint(p, inner, width(), _st.shadow);
+		_boxShadow.paint(p, inner, st::innerDropdownRadius);
 		_roundRect.paint(p, inner);
 	}
 }
@@ -130,7 +151,7 @@ void InnerDropdown::leaveEventHook(QEvent *e) {
 
 void InnerDropdown::otherEnter() {
 	if (_autoHiding) {
-		if (const auto widget = static_cast<RpWidget *>(_scroll->widget())) {
+		if (const auto widget = static_cast<RpWidget*>(_scroll->widget())) {
 			const auto weak = base::make_weak(widget);
 			SendPendingMoveResizeEvents(widget);
 			if (weak.get()) {
@@ -153,7 +174,9 @@ void InnerDropdown::otherLeave() {
 	}
 }
 
-void InnerDropdown::setOrigin(PanelAnimation::Origin origin) { _origin = origin; }
+void InnerDropdown::setOrigin(PanelAnimation::Origin origin) {
+	_origin = origin;
+}
 
 void InnerDropdown::showAnimated(PanelAnimation::Origin origin) {
 	setOrigin(origin);
@@ -278,7 +301,11 @@ void InnerDropdown::startOpacityAnimation(bool hiding) {
 	prepareCache();
 	_hiding = hiding;
 	hideChildren();
-	_a_opacity.start([=] { opacityAnimationCallback(); }, _hiding ? 1. : 0., _hiding ? 0. : 1., _st.duration);
+	_a_opacity.start(
+		[=] { opacityAnimationCallback(); },
+		_hiding ? 1. : 0.,
+		_hiding ? 0. : 1.,
+		_st.duration);
 }
 
 void InnerDropdown::showStarted() {
@@ -307,9 +334,9 @@ void InnerDropdown::startShowAnimation() {
 		const auto pixelRatio = style::DevicePixelRatio();
 		_showAnimation = std::make_unique<PanelAnimation>(_st.animation, _origin);
 		auto inner = rect().marginsRemoved(_st.padding);
-		_showAnimation->setFinalImage(
-			std::move(cache), QRect(inner.topLeft() * pixelRatio, inner.size() * pixelRatio), st::innerDropdownRadius);
-		_showAnimation->setCornerMasks(Images::CornersMask(st::innerDropdownRadius));
+		_showAnimation->setFinalImage(std::move(cache), QRect(inner.topLeft() * pixelRatio, inner.size() * pixelRatio), st::innerDropdownRadius);
+		_showAnimation->setCornerMasks(
+			Images::CornersMask(st::innerDropdownRadius));
 		_showAnimation->start();
 	}
 	hideChildren();
@@ -326,7 +353,7 @@ QImage InnerDropdown::grabForPanelAnimation() {
 		QPainter p(&result);
 		_roundRect.paint(p, rect().marginsRemoved(_st.padding));
 		for (const auto child : children()) {
-			if (const auto widget = qobject_cast<QWidget *>(child)) {
+			if (const auto widget = qobject_cast<QWidget*>(child)) {
 				RenderWidget(p, widget, widget->pos());
 			}
 		}
@@ -346,14 +373,16 @@ void InnerDropdown::opacityAnimationCallback() {
 	}
 }
 
-void InnerDropdown::showAnimationCallback() { update(); }
+void InnerDropdown::showAnimationCallback() {
+	update();
+}
 
 bool InnerDropdown::eventFilter(QObject *obj, QEvent *e) {
 	if (e->type() == QEvent::Enter) {
 		otherEnter();
 	} else if (e->type() == QEvent::Leave) {
 		otherLeave();
-	} else if (e->type() == QEvent::MouseButtonRelease && static_cast<QMouseEvent *>(e)->button() == Qt::LeftButton) {
+	} else if (e->type() == QEvent::MouseButtonRelease && static_cast<QMouseEvent*>(e)->button() == Qt::LeftButton) {
 		if (isHidden() || _hiding) {
 			otherEnter();
 		} else {
@@ -365,9 +394,8 @@ bool InnerDropdown::eventFilter(QObject *obj, QEvent *e) {
 
 int InnerDropdown::resizeGetHeight(int newWidth) {
 	auto newHeight = _st.padding.top() + _st.scrollMargin.top() + _st.scrollMargin.bottom() + _st.padding.bottom();
-	if (auto widget = static_cast<RpWidget *>(_scroll->widget())) {
-		auto containerWidth =
-			newWidth - _st.padding.left() - _st.padding.right() - _st.scrollMargin.left() - _st.scrollMargin.right();
+	if (auto widget = static_cast<RpWidget*>(_scroll->widget())) {
+		auto containerWidth = newWidth - _st.padding.left() - _st.padding.right() - _st.scrollMargin.left() - _st.scrollMargin.right();
 		widget->resizeToWidth(containerWidth);
 		newHeight += widget->height();
 	}
@@ -377,20 +405,27 @@ int InnerDropdown::resizeGetHeight(int newWidth) {
 	return newHeight;
 }
 
-InnerDropdown::Container::Container(QWidget *parent, object_ptr<RpWidget> child, const style::InnerDropdown &st)
-	: RpWidget(parent), _child(std::move(child)), _st(st) {
+InnerDropdown::Container::Container(
+	QWidget *parent,
+	object_ptr<RpWidget> child,
+	const style::InnerDropdown &st)
+: RpWidget(parent)
+, _child(std::move(child))
+, _st(st) {
 	_child->setParent(this);
 	_child->moveToLeft(_st.scrollPadding.left(), _st.scrollPadding.top());
 }
 
-void InnerDropdown::Container::visibleTopBottomUpdated(int visibleTop, int visibleBottom) {
+void InnerDropdown::Container::visibleTopBottomUpdated(
+		int visibleTop,
+		int visibleBottom) {
 	setChildVisibleTopBottom(_child, visibleTop, visibleBottom);
 }
 
 void InnerDropdown::Container::resizeToContent() {
 	auto newWidth = _st.scrollPadding.left() + _st.scrollPadding.right();
 	auto newHeight = _st.scrollPadding.top() + _st.scrollPadding.bottom();
-	if (auto child = static_cast<RpWidget *>(children().front())) {
+	if (auto child = static_cast<RpWidget*>(children().front())) {
 		newWidth += child->width();
 		newHeight += child->height();
 	}
