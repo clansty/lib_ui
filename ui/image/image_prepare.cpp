@@ -7,6 +7,7 @@
 #include "ui/image/image_prepare.h"
 
 #include "ui/effects/animation_value.h"
+#include "ui/image/svg_safety.h"
 #include "ui/style/style_core.h"
 #include "ui/painter.h"
 #include "base/flat_map.h"
@@ -14,6 +15,7 @@
 #include "base/bytes.h"
 #include "styles/palette.h"
 #include "styles/style_basic.h"
+#include "ayu/ayu_ui_settings.h"
 
 #include <zlib.h>
 #include <QtCore/QFile>
@@ -390,6 +392,12 @@ std::array<QImage, 4> PrepareCorners(
 		}
 	}
 	result.resize(result.size() - stream.avail_out);
+
+	// resize() down never sheds capacity, so without this the caller keeps
+	// the whole kMaxGzipFileSize scratch buffer alive for however little was
+	// actually unpacked - and Lottie copies it onto a worker thread.
+	result.squeeze();
+
 	return result;
 }
 
@@ -409,6 +417,11 @@ std::array<QImage, 4> PrepareCorners(
 				bytes.remove(start, end + 4 - start);
 			}
 		}
+	}
+	bytes = SanitizeSvg(bytes);
+	if (bytes.isEmpty()) {
+		LOG(("Svg Error: Unsafe data."));
+		return {};
 	}
 	auto renderer = QSvgRenderer(bytes);
 	if (!renderer.isValid()) {
@@ -455,7 +468,9 @@ std::array<QImage, 4> PrepareCorners(
 		return {};
 	}
 	const auto size = reader.size();
-	if (size.width() * size.height() > kReadMaxArea) {
+	if (size.width() <= 0
+		|| size.height() <= 0
+		|| (qint64(size.width()) * size.height() > kReadMaxArea)) {
 		return {};
 	}
 	auto result = ReadResult();
@@ -1131,8 +1146,20 @@ QImage Round(
 		QRect target) {
 	if (!static_cast<int>(corners)) {
 		return std::move(image);
-	} else if (radius == ImageRoundRadius::Ellipse
-		|| radius == ImageRoundRadius::AyuUserpic) {
+	} else if (radius == ImageRoundRadius::AyuUserpic) {
+		const auto corners_val = AyuUiSettings::getAvatarCorners();
+		if (corners_val >= AyuUiSettings::kMaxAvatarCorners) {
+			return Circle(std::move(image), target);
+		} else if (corners_val <= 0) {
+			return std::move(image);
+		}
+		const auto size = target.isEmpty()
+			? std::min(image.width(), image.height())
+			: std::min(target.width(), target.height());
+		const auto r = int(double(corners_val) / AyuUiSettings::kMaxAvatarCorners * size / 2.0)
+			/ style::DevicePixelRatio();
+		return Round(std::move(image), CornersMask(r), corners, target);
+	} else if (radius == ImageRoundRadius::Ellipse) {
 		Assert((corners & RectPart::AllCorners) == RectPart::AllCorners);
 		return Circle(std::move(image), target);
 	}

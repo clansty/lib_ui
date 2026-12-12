@@ -49,6 +49,35 @@ void OverlayWidgetCache(QPainter &p, Ui::RpWidget *widget) {
 	}
 }
 
+[[nodiscard]] QRect ClampToAvailable(QRect geometry, const QRect &available) {
+	if (available.isNull()) {
+		return geometry;
+	}
+	auto topLeft = geometry.topLeft();
+	if (topLeft.x() + geometry.width() > available.x() + available.width()) {
+		topLeft.setX(available.x() + available.width() - geometry.width());
+	}
+	if (topLeft.x() < available.x()) {
+		topLeft.setX(available.x());
+	}
+	if (topLeft.y() + geometry.height() > available.y() + available.height()) {
+		topLeft.setY(available.y() + available.height() - geometry.height());
+	}
+	if (topLeft.y() < available.y()) {
+		topLeft.setY(available.y());
+	}
+	geometry.moveTopLeft(topLeft);
+	return geometry;
+}
+
+[[nodiscard]] bool SameForeignParent(
+		const Platform::ForeignParent &a,
+		const Platform::ForeignParent &b) {
+	return (a.type == b.type)
+		&& (a.x11 == b.x11)
+		&& (a.wayland == b.wayland);
+}
+
 class PanelShow final : public Show {
 public:
 	explicit PanelShow(not_null<SeparatePanel*> panel);
@@ -389,6 +418,8 @@ void SeparatePanel::ResizeEdge::updateFromResize(QPoint delta) {
 
 SeparatePanel::SeparatePanel(SeparatePanelArgs &&args)
 : RpWidget(args.parent)
+, _anchorGeometry(std::move(args.anchorGeometry))
+, _transientParent(std::move(args.transientParent))
 , _menuSt(args.menuSt ? *args.menuSt : st::popupMenuWithIcons)
 , _close(this, st::separatePanelClose)
 , _back(this, object_ptr<IconButton>(this, st::separatePanelBack))
@@ -402,15 +433,18 @@ SeparatePanel::SeparatePanel(SeparatePanelArgs &&args)
 	rpl::combine(
 		shownValue(),
 		_fullscreen.value()
-	) | rpl::filter([=](bool shown, bool) {
-		return shown;
-	}) | rpl::on_next([=](bool, bool fullscreen) {
+	) | rpl::on_next([=](bool shown, bool fullscreen) {
+		if (!shown) {
+			_exposed = false;
+			return;
+		}
 		if (_animationCache.isNull()) {
 			updateControlsVisibility(fullscreen);
 		}
 		Platform::SetWindowMargins(
 			this,
 			_useTransparency ? computePadding() : QMargins());
+		Platform::SetForeignTransientParent(this, _transientParent);
 	}, lifetime());
 
 	Platform::FullScreenEvents(
@@ -439,11 +473,22 @@ void SeparatePanel::setTitleHeight(int height) {
 	updateControlsGeometry();
 }
 
-void SeparatePanel::setTitleBadge(object_ptr<RpWidget> badge) {
-	if (badge) {
-		badge->setParent(this);
+void SeparatePanel::setTitleBadge(TitleBadgeDescriptor descriptor) {
+	if (!descriptor.paint || descriptor.size.isEmpty()) {
+		_titleBadge.destroy();
+	} else {
+		_titleBadge = object_ptr<RpWidget>(this);
+		const auto raw = _titleBadge.data();
+		raw->resize(descriptor.size);
+		raw->paintRequest() | rpl::on_next([
+			raw,
+			paint = std::move(descriptor.paint)
+		](const QRect &) {
+			auto p = QPainter(raw);
+			paint(p, raw->size());
+		}, raw->lifetime());
+		raw->setVisible(!_fullscreen.current());
 	}
-	_titleBadge = std::move(badge);
 	updateTitleGeometry(width());
 }
 
@@ -956,6 +1001,16 @@ void SeparatePanel::setHideOnDeactivate(bool hideOnDeactivate) {
 	}
 }
 
+void SeparatePanel::setAnchorData(
+		std::optional<QRect> geometry,
+		Platform::ForeignParent transientParent) {
+	_anchorGeometry = std::move(geometry);
+	if (!SameForeignParent(_transientParent, transientParent)) {
+		_transientParent = std::move(transientParent);
+		Platform::SetForeignTransientParent(this, _transientParent);
+	}
+}
+
 void SeparatePanel::showAndActivate() {
 	if (isHidden()) {
 		while (const auto widget = QApplication::activePopupWidget()) {
@@ -963,12 +1018,26 @@ void SeparatePanel::showAndActivate() {
 				break;
 			}
 		}
+		moveToAnchorGeometry();
 	}
 	toggleOpacityAnimation(true);
 	raise();
 	setWindowState(windowState() | Qt::WindowActive);
 	activateWindow();
 	setFocus();
+}
+
+void SeparatePanel::moveToAnchorGeometry() {
+	if (!_anchorGeometry || _anchorGeometry->isEmpty()) {
+		return;
+	}
+	const auto screen = QGuiApplication::screenAt(_anchorGeometry->center())
+		? QGuiApplication::screenAt(_anchorGeometry->center())
+		: QGuiApplication::primaryScreen();
+	const auto available = screen ? screen->availableGeometry() : QRect();
+	auto geometry = QRect(QPoint(), size());
+	geometry.moveCenter(_anchorGeometry->center());
+	Ui::SetGeometryAndScreen(this, ClampToAvailable(geometry, available));
 }
 
 void SeparatePanel::keyPressEvent(QKeyEvent *e) {
@@ -1334,35 +1403,24 @@ QMargins SeparatePanel::computePadding() const {
 
 void SeparatePanel::initGeometry(QSize size) {
 	const auto active = QApplication::activeWindow();
-	const auto available = !active
-		? QGuiApplication::primaryScreen()->availableGeometry()
-		: active->screen()->availableGeometry();
-	const auto parentGeometry = (active
-		&& active->isVisible()
-		&& active->isActiveWindow())
-		? active->geometry()
-		: available;
-
-	auto center = parentGeometry.center();
-	if (size.height() > available.height()) {
-		size = QSize(size.width(), available.height());
-	}
-	if (center.x() + size.width() / 2
-		> available.x() + available.width()) {
-		center.setX(
-			available.x() + available.width() - size.width() / 2);
-	}
-	if (center.x() - size.width() / 2 < available.x()) {
-		center.setX(available.x() + size.width() / 2);
-	}
-	if (center.y() + size.height() / 2
-		> available.y() + available.height()) {
-		center.setY(
-			available.y() + available.height() - size.height() / 2);
-	}
-	if (center.y() - size.height() / 2 < available.y()) {
-		center.setY(available.y() + size.height() / 2);
-	}
+	const auto anchor = (_anchorGeometry && !_anchorGeometry->isEmpty())
+		? _anchorGeometry
+		: std::optional<QRect>();
+	const auto screen = anchor
+		? ([&] {
+			if (const auto result = QGuiApplication::screenAt(
+					anchor->center())) {
+				return result;
+			}
+			return QGuiApplication::primaryScreen();
+		}())
+		: (active ? active->screen() : QGuiApplication::primaryScreen());
+	const auto available = screen ? screen->availableGeometry() : QRect();
+	const auto parentGeometry = anchor
+		? *anchor
+		: ((active && active->isVisible() && active->isActiveWindow())
+			? active->geometry()
+			: available);
 	_useTransparency = Platform::TranslucentWindowsSupported();
 	_padding = _useTransparency
 		? st::callShadow.extend
@@ -1377,16 +1435,30 @@ void SeparatePanel::initGeometry(QSize size) {
 
 	setAttribute(Qt::WA_OpaquePaintEvent, !_useTransparency);
 	if (!_fullscreen.current()) {
-		const auto rect = [&] {
-			const auto initRect = QRect(QPoint(), size);
-			const auto shift = center - initRect.center();
-			return initRect.translated(shift).marginsAdded(_padding);
-		}();
-		move(rect.topLeft());
+		if (!available.isNull() && size.height() > available.height()) {
+			size = QSize(size.width(), available.height());
+		}
+		const auto rect = ClampToAvailable([&] {
+			auto result = QRect(QPoint(), size).marginsAdded(_padding);
+			result.moveCenter(parentGeometry.center());
+			return result;
+		}(), available);
 		if (_allowResize) {
 			setMinimumSize(rect.size());
 		} else {
 			setFixedSize(rect.size());
+		}
+		if (!anchor && _transientParent) {
+			// Don't set the position, so that the WM/compositor itself
+			// places us relative to the transient parent (on X11 that
+			// requires not setting the position hint). WA_Moved is already
+			// set by RpWidget constructor's zero setGeometry call, so it
+			// must be cleared back, otherwise QWidgetPrivate::create
+			// passes the position to the QWindow.
+			resize(rect.size());
+			setAttribute(Qt::WA_Moved, false);
+		} else {
+			Ui::SetGeometryAndScreen(this, rect);
 		}
 		updateControlsGeometry();
 	}
@@ -1424,6 +1496,10 @@ void SeparatePanel::updateControlsGeometry() {
 }
 
 void SeparatePanel::paintEvent(QPaintEvent *e) {
+	if (!_exposed && windowHandle() && windowHandle()->isExposed()) {
+		_exposed = true;
+		Platform::SetForeignTransientParent(this, _transientParent);
+	}
 	auto p = QPainter(this);
 	if (!_animationCache.isNull()) {
 		auto opacity = _opacityAnimation.value(_visible ? 1. : 0.);
@@ -1435,8 +1511,8 @@ void SeparatePanel::paintEvent(QPaintEvent *e) {
 
 			PainterHighQualityEnabler hq(p);
 			auto marginRatio = (1. - opacity) / 5;
-			auto marginWidth = qRound(width() * marginRatio);
-			auto marginHeight = qRound(height() * marginRatio);
+			auto marginWidth = int(base::SafeRound(width() * marginRatio));
+			auto marginHeight = int(base::SafeRound(height() * marginRatio));
 			p.drawPixmap(
 				rect().marginsRemoved(
 					QMargins(

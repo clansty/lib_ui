@@ -46,6 +46,8 @@ void style_InitFontsResource() {
 namespace style {
 namespace {
 
+constexpr auto kSubSuperMultiplier = 0.75;
+
 QString Custom;
 
 } // namespace
@@ -104,6 +106,31 @@ base::flat_map<uint64, uint32> QtFontsKeys;
 		| (uint64(font.strikeOut() ? 1 : 0) << 12)
 		| (uint64(font.pixelSize()));
 }
+
+#ifdef LIB_UI_USE_PANGO
+
+// A font added straight from the resources is registered with fontconfig under
+// its resource path, which nothing but Qt can open - and here the text is
+// shaped and drawn by Pango, through fontconfig. So the fonts are written out
+// once and loaded from real files, which both can read.
+[[nodiscard]] QString ExtractedFontPath(const QString &filePath) {
+	const auto directory = Ui::Integration::Instance().fontsCacheFolder();
+	if (directory.isEmpty() || !QDir().mkpath(directory)) {
+		LOG(("Font Error: could not create '%1'.").arg(directory));
+		return filePath;
+	}
+	const auto result = directory + '/' + QFileInfo(filePath).fileName();
+	if (QFile::exists(result)) {
+		QFile::remove(result);
+	}
+	if (!QFile::copy(filePath, result)) {
+		LOG(("Font Error: could not write '%1'.").arg(result));
+		return filePath;
+	}
+	return result;
+}
+
+#endif // LIB_UI_USE_PANGO
 
 bool LoadCustomFont(const QString &filePath) {
 	auto regularId = QFontDatabase::addApplicationFont(filePath);
@@ -327,23 +354,30 @@ struct Metrics {
 
 	const auto adjust = (overriden || system);
 	const auto metrics = ComputeMetrics(font, adjust);
-	font.setPixelSize(metrics.pixelSize);
 
-	font.setWeight((flags & (FontFlag::Bold | FontFlag::Semibold))
-		? QFont::DemiBold
-		: QFont::Normal);
-	if (font.bold()) {
-		const auto style = QFontInfo(font).styleName();
-		if (!style.isEmpty() && !style.startsWith(
-				"Semibold",
-				Qt::CaseInsensitive)) {
-			font.setBold(true);
-		}
+	if (monospace || !(flags & FontFlag::SubOrSuper)) {
+		font.setPixelSize(metrics.pixelSize);
+	} else {
+		font.setPixelSize(
+			int(base::SafeRound(metrics.pixelSize * kSubSuperMultiplier)));
 	}
+	if (!monospace) {
+		font.setWeight((flags & FontFlag::Bold)
+			? QFont::DemiBold
+			: QFont::Normal);
+		if (font.bold()) {
+			const auto style = QFontInfo(font).styleName();
+			if (!style.isEmpty() && !style.startsWith(
+					"Semibold",
+					Qt::CaseInsensitive)) {
+				font.setBold(true);
+			}
+		}
 
-	font.setItalic(flags & FontFlag::Italic);
-	font.setUnderline(flags & FontFlag::Underline);
-	font.setStrikeOut(flags & FontFlag::StrikeOut);
+		font.setItalic(flags & FontFlag::Italic);
+		font.setUnderline(flags & FontFlag::Underline);
+		font.setStrikeOut(flags & FontFlag::StrikeOut);
+	}
 
 	const auto index = (family == Custom) ? 0 : RegisterFontFamily(family);
 	return {
@@ -371,7 +405,12 @@ void StartFonts() {
 	const auto name = u"Open Sans"_q;
 
 	for (const auto &file : QDir(u":/gui/fonts/"_q).entryInfoList()) {
-		LoadCustomFont(file.canonicalFilePath());
+		const auto path = file.canonicalFilePath();
+#ifdef LIB_UI_USE_PANGO
+		LoadCustomFont(ExtractedFontPath(path));
+#else // LIB_UI_USE_PANGO
+		LoadCustomFont(path);
+#endif // !LIB_UI_USE_PANGO
 	}
 
 	if (!QFontInfo(name).family().trimmed().startsWith(
@@ -435,6 +474,9 @@ FontData::FontData(const FontResolveResult &result, FontVariants *modified)
 	descent = height - ascent;
 	spacew = width(QLatin1Char(' '));
 	elidew = width(u"..."_q);
+
+	fascent = Ui::Fixed::FromReal(result.ascent);
+	fleading = Ui::Fixed::FromReal(_m.leading());
 }
 
 Font FontData::bold(bool set) const {
@@ -453,8 +495,8 @@ Font FontData::strikeout(bool set) const {
 	return otherFlagsFont(FontFlag::StrikeOut, set);
 }
 
-Font FontData::semibold(bool set) const {
-	return otherFlagsFont(FontFlag::Semibold, set);
+Font FontData::suborsuper(bool set) const {
+	return otherFlagsFont(FontFlag::SubOrSuper, set);
 }
 
 Font FontData::monospace(bool set) const {
@@ -474,7 +516,11 @@ int FontData::family() const {
 }
 
 Font FontData::otherFlagsFont(FontFlag flag, bool set) const {
-	const auto newFlags = set ? (_flags | flag) : (_flags & ~flag);
+	const auto newFlags = !set
+		? (_flags & ~flag)
+		: ((_flags | flag) & FontFlag::Monospace)
+		? FontFlag::Monospace
+		: (_flags | flag);
 	if (!_modified[newFlags]) {
 		_modified[newFlags] = Font(_size, newFlags, _family, &_modified);
 	}

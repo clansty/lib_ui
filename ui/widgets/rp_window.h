@@ -36,10 +36,13 @@ using WindowTitleHitTestFlags = base::flags<WindowTitleHitTestFlag>;
 class RpWindow : public RpWidget {
 public:
 	explicit RpWindow(QWidget *parent = nullptr);
+	explicit RpWindow(bool translucent, QWidget *parent = nullptr);
 	~RpWindow();
 
 	[[nodiscard]] not_null<RpWidget*> body();
 	[[nodiscard]] not_null<const RpWidget*> body() const;
+	[[nodiscard]] RpWidget *titleWidget();
+	[[nodiscard]] const RpWidget *titleWidget() const;
 	[[nodiscard]] QMargins frameMargins() const;
 
 	// In Windows 11 the window rounding shadow takes about

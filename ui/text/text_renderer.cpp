@@ -6,47 +6,23 @@
 //
 #include "ui/text/text_renderer.h"
 
-#include "ui/text/text_bidi_algorithm.h"
 #include "ui/text/text_block.h"
 #include "ui/text/text_extended_data.h"
-#include "ui/text/text_stack_engine.h"
 #include "ui/text/text_word.h"
+#include "ui/style/style_core.h"
 #include "styles/style_basic.h"
 
-#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-#include <private/qharfbuzz_p.h>
-#endif // Qt < 6.0.0
+#include <QtGui/QPaintEngine>
 
 namespace Ui::Text {
 namespace {
 
-constexpr auto kMaxItemLength = 4096;
 constexpr auto kQuoteHeaderTextLarge = 25;
 
-void InitTextItemWithScriptItem(QTextItemInt &ti, const QScriptItem &si) {
-	// explicitly initialize flags so that initFontAttributes can be called
-	// multiple times on the same TextItem
-	ti.flags = { };
-	if (si.analysis.bidiLevel % 2)
-		ti.flags |= QTextItem::RightToLeft;
-	ti.ascent = si.ascent;
-	ti.descent = si.descent;
-
-	if (ti.charFormat.hasProperty(QTextFormat::TextUnderlineStyle)) {
-		ti.underlineStyle = ti.charFormat.underlineStyle();
-	} else if (ti.charFormat.boolProperty(QTextFormat::FontUnderline)
-		|| ti.f->underline()) {
-		ti.underlineStyle = QTextCharFormat::SingleUnderline;
-	}
-
-	// compat
-	if (ti.underlineStyle == QTextCharFormat::SingleUnderline)
-		ti.flags |= QTextItem::Underline;
-
-	if (ti.f->overline() || ti.charFormat.fontOverline())
-		ti.flags |= QTextItem::Overline;
-	if (ti.f->strikeOut() || ti.charFormat.fontStrikeOut())
-		ti.flags |= QTextItem::StrikeOut;
+const ClickHandlerPtr &CustomEmojiMismatchLink() {
+	static const ClickHandlerPtr result
+		= std::make_shared<LambdaClickHandler>([] {});
+	return result;
 }
 
 void AppendRange(
@@ -167,6 +143,7 @@ void Renderer::enumerate() {
 	Expects(!_geometry.outElided);
 
 	_lineHeight = _t->lineHeight();
+	_lineAscent = _t->_st->font->fascent;
 	_blocksSize = _t->_blocks.size();
 	_str = _t->_text.unicode();
 
@@ -191,10 +168,9 @@ void Renderer::enumerate() {
 				_t->_startParagraphRTL));
 	}
 
-	_lineHeight = _t->lineHeight();
 	_fontHeight = _t->_st->font->height;
-	auto last_rBearing = QFixed(0);
-	_last_rPadding = QFixed(0);
+	auto last_rBearing = Fixed(0);
+	_last_rPadding = Fixed(0);
 
 	const auto guard = gsl::finally([&] {
 		if (_p) {
@@ -220,6 +196,7 @@ void Renderer::enumerate() {
 				--_quoteLinesLeft;
 			}
 			if (!hidden) {
+				resolveLineGeometry(w->position());
 				fillParagraphBg(changed ? _quotePadding.bottom() : 0);
 				if (!drawLinePostprocessed(w->position(), begin(_t->_blocks) + blockIndex) && !_quoteExpandLinkLookup) {
 					return;
@@ -282,6 +259,7 @@ void Renderer::enumerate() {
 		if (_quoteLinesLeft) {
 			--_quoteLinesLeft;
 		}
+		resolveLineGeometry(lineEnd);
 		fillParagraphBg(0);
 		while (_t->blockPosition(begin(_t->_blocks) + blockIndex + 1) < lineEnd) {
 			++blockIndex;
@@ -306,6 +284,7 @@ void Renderer::enumerate() {
 		if (_quoteLinesLeft) {
 			--_quoteLinesLeft;
 
+			resolveLineGeometry(_t->_text.size());
 			fillParagraphBg(_quotePadding.bottom());
 			if (!drawLinePostprocessed(_t->_text.size(), end(_t->_blocks))) {
 				return;
@@ -316,6 +295,16 @@ void Renderer::enumerate() {
 		_lookupResult.symbol = _t->_text.size();
 		_lookupResult.afterSymbol = false;
 	}
+}
+
+void Renderer::resolveLineGeometry(uint16 lineEnd) {
+	const auto metrics = _t->resolveLineMetrics(
+		_lineStart,
+		lineEnd,
+		_lineStartBlock);
+	_lineHeight = metrics.height();
+	_lineAscent = metrics.ascent;
+	_yDelta = _lineAscent - _t->_st->font->fascent;
 }
 
 void Renderer::fillParagraphBg(int paddingBottom) {
@@ -484,7 +473,7 @@ void Renderer::initNextParagraph(
 			: (*i)->position())
 			- _paragraphStart;
 	}
-	_paragraphAnalysis.resize(0);
+	_paragraph.clear();
 	initNextLine();
 }
 
@@ -516,20 +505,27 @@ void Renderer::initNextLine() {
 }
 
 void Renderer::initParagraphBidi() {
-	if (!_paragraphLength || !_paragraphAnalysis.isEmpty()) {
-		return;
-	}
-
-	_paragraphAnalysis.resize(_paragraphLength);
-	BidiAlgorithm bidi(
-		_str + _paragraphStart,
-		_paragraphAnalysis.data(),
+	_paragraph.resolve(
+		_t,
+		_paragraphStart,
 		_paragraphLength,
 		(_paragraphDirection == Qt::RightToLeft),
-		_paragraphStartBlock,
-		_t->_blocks.cend(),
-		_paragraphStart);
-	bidi.process();
+		int(_paragraphStartBlock - begin(_t->_blocks)),
+		-1,
+		_p ? _p->paintEngine()->paintDevice()->devicePixelRatioF() : 1.);
+}
+
+// The caret at an edge of the line - which edge is which depends on the
+// direction the paragraph runs in.
+void Renderer::lookupLineEdge(uint16 lineEnd, bool pastLineEnd) {
+	const auto atLineEnd = (_paragraphDirection == Qt::RightToLeft)
+		? !pastLineEnd
+		: pastLineEnd;
+	const auto hasSymbols = (lineEnd > _lineStart);
+	_lookupResult.symbol = (atLineEnd && hasSymbols)
+		? (lineEnd - 1)
+		: _lineStart;
+	_lookupResult.afterSymbol = (atLineEnd && hasSymbols);
 }
 
 bool Renderer::drawLinePostprocessed(
@@ -585,11 +581,10 @@ bool Renderer::drawLinePostprocessed(
 }
 
 bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
-	_yDelta = (_lineHeight - _fontHeight) / 2;
-	if (_yTo >= 0 && (_y + _yDelta >= _yTo || _y >= _yTo)) {
+	if (_yTo >= 0 && _y >= _yTo) {
 		return false;
 	}
-	if (_y + _yDelta + _fontHeight <= _yFrom) {
+	if (_y + _lineHeight <= _yFrom) {
 		if (_lookupSymbol) {
 			_lookupResult.symbol = (lineEnd > _lineStart) ? (lineEnd - 1) : _lineStart;
 			_lookupResult.afterSymbol = (lineEnd > _lineStart) ? true : false;
@@ -627,15 +622,33 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 		trimmedLineEnd = _t->blockEnd(end(_t->_blocks));
 	}
 
-	const auto startBlock = _t->_blocks[_lineStartBlock].get();
+	const auto startBlockIt = begin(_t->_blocks) + _lineStartBlock;
+	const auto startBlock = startBlockIt->get();
+	const auto startBlockEnd = _t->blockEnd(startBlockIt);
+	if (!_elidedLine
+		&& (trimmedLineEnd == _lineStart)
+		&& (startBlock->type() == TextBlockType::CustomEmoji)
+		&& (startBlockEnd > trimmedLineEnd)) {
+		trimmedLineEnd = startBlockEnd;
+	}
 
-	const auto extendLeft = (startBlock->position() < _lineStart)
-		? qMin(_lineStart - startBlock->position(), 2)
+	auto extendLeft = (startBlock->position() < _lineStart)
+		? std::min(_lineStart - startBlock->position(), 2)
 		: 0;
+	if (extendLeft
+		&& _t->_text.at(_lineStart - extendLeft).isLowSurrogate()) {
+		--extendLeft;
+	}
 	_localFrom = _lineStart - extendLeft;
-	const auto extendedLineEnd = (endBlock && endBlock->position() < trimmedLineEnd && !_elidedLine)
-		? qMin(uint16(trimmedLineEnd + 2), _t->blockEnd(blocksEnd))
-		: trimmedLineEnd;
+	auto extendedLineEnd = (endBlock
+		&& endBlock->position() < trimmedLineEnd
+		&& !_elidedLine)
+		? std::min(int(trimmedLineEnd) + 2, int(_t->blockEnd(blocksEnd)))
+		: int(trimmedLineEnd);
+	if (extendedLineEnd > trimmedLineEnd
+		&& _t->_text.at(extendedLineEnd - 1).isHighSurrogate()) {
+		--extendedLineEnd;
+	}
 
 	auto lineText = QString::fromRawData(
 		_t->_text.constData() + _localFrom,
@@ -667,15 +680,7 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 	if (!_p) {
 		if (_lookupX < x) {
 			if (_lookupSymbol) {
-				if (_paragraphDirection == Qt::RightToLeft) {
-					_lookupResult.symbol = (lineEnd > _lineStart) ? (lineEnd - 1) : _lineStart;
-					_lookupResult.afterSymbol = (lineEnd > _lineStart) ? true : false;
-					//_lookupResult.uponSymbol = ((_lookupX >= _x) && (lineEnd < _t->_text.size()) && (!endBlock || endBlock->type() != TextBlockType::Skip)) ? true : false;
-				} else {
-					_lookupResult.symbol = _lineStart;
-					_lookupResult.afterSymbol = false;
-					//_lookupResult.uponSymbol = ((_lookupX >= _x) && (_lineStart > 0)) ? true : false;
-				}
+				lookupLineEdge(lineEnd, false);
 			}
 			if (_lookupLink) {
 				_lookupResult.link = nullptr;
@@ -683,15 +688,7 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 			_lookupResult.uponSymbol = false;
 			return false;
 		} else if (_lookupX >= x + (_lineWidth - _wLeft)) {
-			if (_paragraphDirection == Qt::RightToLeft) {
-				_lookupResult.symbol = _lineStart;
-				_lookupResult.afterSymbol = false;
-				//_lookupResult.uponSymbol = ((_lookupX < _x + _w) && (_lineStart > 0)) ? true : false;
-			} else {
-				_lookupResult.symbol = (lineEnd > _lineStart) ? (lineEnd - 1) : _lineStart;
-				_lookupResult.afterSymbol = (lineEnd > _lineStart) ? true : false;
-				//_lookupResult.uponSymbol = ((_lookupX < _x + _w) && (lineEnd < _t->_text.size()) && (!endBlock || endBlock->type() != TextBlockType::Skip)) ? true : false;
-			}
+			lookupLineEdge(lineEnd, true);
 			if (_lookupLink) {
 				_lookupResult.link = nullptr;
 			}
@@ -699,6 +696,18 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 			return false;
 		}
 	}
+
+	// Kept to the end of this call, where the items have been laid out and the
+	// exact end of the text is known: taking what is left away from the line
+	// width counts the last word's bearing, which the items do not, and the
+	// difference left a gap. A line with no items has nothing to wait for.
+	auto fillTillLineEnd = false;
+	const auto fillSelectTillLineEnd = [&](Fixed from) {
+		if (fillTillLineEnd) {
+			fillTillLineEnd = false;
+			fillSelectRange({ from, _x + _lineWidth });
+		}
+	};
 
 	if (_fullWidthSelection) {
 		const auto selectFromStart = (_selection.to > _lineStart)
@@ -718,11 +727,12 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 		if ((selectTillEnd && _paragraphDirection == Qt::LeftToRight)
 			|| (selectFromStart && _paragraphDirection == Qt::RightToLeft)) {
 			if (x < _x + _wLeft) {
-				fillSelectRange({ x + _lineWidth - _wLeft, _x + _lineWidth });
+				fillTillLineEnd = true;
 			}
 		}
 	}
 	if (trimmedLineEnd == _lineStart && !_elidedLine) {
+		fillSelectTillLineEnd(x);
 		return true;
 	}
 
@@ -735,70 +745,125 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 		? (_lineWidth.toReal() - _f->elidew) / 2.
 		: -1;
 	auto rightLineLengthLeft = leftLineLengthLeft;
-	auto engine = StackEngine(
+	auto shaper = LineShaper(
 		_t,
+		_paragraph,
 		_localFrom,
 		lineText,
-		gsl::span(_paragraphAnalysis).subspan(_localFrom - _paragraphStart),
 		_lineStartBlock,
 		_blocksSize);
-	auto &e = engine.wrapped();
 
-	int firstItem = e.findItem(lineStart), lastItem = e.findItem(lineStart + lineLength - 1);
-	int nItems = (firstItem >= 0 && lastItem >= firstItem) ? (lastItem - firstItem + 1) : 0;
+	const auto firstItem = shaper.findItem(lineStart);
+	const auto lastItem = shaper.findItem(lineStart + lineLength - 1);
+	const auto nItems = (firstItem >= 0 && lastItem >= firstItem)
+		? (lastItem - firstItem + 1)
+		: 0;
 	if (!nItems) {
+		fillSelectTillLineEnd(x);
 		return !_elidedLine;
 	}
 
-	int skipIndex = -1;
-	QVarLengthArray<int> visualOrder(nItems);
-	QVarLengthArray<uchar> levels(nItems);
-	QVarLengthArray<std::vector<Block>::const_iterator> blocks(nItems);
-	for (int i = 0; i < nItems; ++i) {
-		const auto blockIt = blocks[i] = engine.shapeGetBlock(firstItem + i);
-		auto &si = e.layoutData->items[firstItem + i];
-		if ((*blockIt)->type() == TextBlockType::Skip) {
-			levels[i] = si.analysis.bidiLevel = 0;
-			skipIndex = i;
-		} else {
-			levels[i] = si.analysis.bidiLevel;
-		}
-	}
-	QTextEngine::bidiReorder(nItems, levels.data(), visualOrder.data());
-	if (style::RightToLeft() && skipIndex == nItems - 1) {
-		for (auto i = nItems; i > 1;) {
-			--i;
-			visualOrder[i] = visualOrder[i - 1];
-		}
-		visualOrder[0] = skipIndex;
-	}
+	shaper.shapeRange(firstItem, lastItem);
+	const auto &items = shaper.items();
+	const auto visualOrder = shaper.visualOrder();
 
-	auto textY = _y + _yDelta + _t->_st->font->ascent;
+	// Only a click and a middle elision ask about letters at all.
+	const auto attributes = (_lookupSymbol || _elisionMiddle)
+		? shaper.attributes()
+		: gsl::span<const CharAttribute>();
+
+	auto textY = _y + _lineAscent;
 	auto emojiY = (_t->_st->font->height - st::emojiSize) / 2;
+	const auto customObjectRect = [&](
+			CustomEmoji *custom,
+			Fixed x,
+			const std::optional<CustomEmojiVerticalMetrics> &vertical) {
+		return QRect(
+			x.toInt(),
+			_y + (vertical
+				? (_lineAscent - vertical->ascent)
+				: (_yDelta + emojiY)).toInt(),
+			custom->width(),
+			vertical ? vertical->height() : st::emojiSize);
+	};
+	const auto fillBackground = [&](
+			FixedRange range,
+			int top,
+			int height,
+			const QBrush &brush) {
+		if (range.empty() || brush.style() == Qt::NoBrush) {
+			return;
+		}
+		const auto left = range.from.toInt();
+		const auto width = range.till.toInt() - left;
+		_p->fillRect(left, top, width, height, brush);
+	};
+	const auto fillMarked = [&](FixedRange range, int top, int height) {
+		if (!_palette || !_palette->markBg->c.alpha()) {
+			return;
+		}
+		fillBackground(range, top, height, _palette->markBg->b);
+	};
+	const auto fillColorizedBackground = [&](
+			FixedRange range,
+			FixedRange selected,
+			int top,
+			int height) {
+		if (!_background.brush) {
+			return;
+		}
+		if (selected.empty()) {
+			fillBackground(range, top, height, *_background.brush);
+			return;
+		}
+		if (range.from < selected.from) {
+			fillBackground(
+				{ range.from, selected.from },
+				top,
+				height,
+				*_background.brush);
+		}
+		if (const auto selectedBrush = _background.brushSelected) {
+			fillBackground(selected, top, height, *selectedBrush);
+		} else if (_palette && _palette->selectBg->c.alpha()) {
+			fillBackground(selected, top, height, _palette->selectBg->b);
+		}
+		if (selected.till < range.till) {
+			fillBackground(
+				{ selected.till, range.till },
+				top,
+				height,
+				*_background.brush);
+		}
+	};
 
 	auto lastLeftToMiddleX = x;
 
 	_f = style::font();
 	for (int i = 0; i < nItems; ++i) {
 		const auto paintRightToMiddleElision = (leftLineLengthLeft == 0);
-		const auto item = firstItem + visualOrder[paintRightToMiddleElision
+		const auto index = visualOrder[paintRightToMiddleElision
 			? (nItems - 1 - i)
 			: i];
-		const auto blockIt = blocks[item - firstItem];
+		const auto &item = items[index];
+		const auto blockIt = begin(_t->_blocks) + item.blockIndex;
 		const auto block = blockIt->get();
-		const auto isLastItem = (item == lastItem);
-		const auto &si = e.layoutData->items.at(item);
-		const auto rtl = (si.analysis.bidiLevel % 2);
+		const auto isLastItem = (index == nItems - 1);
+		const auto rtl = item.rtl();
 
-		applyBlockProperties(e, block);
-		if (si.analysis.flags >= QScriptAnalysis::TabOrObject) {
+		applyBlockProperties(block);
+		const auto marked = (block->flags() & TextBlockFlag::Marked);
+		const auto baselineShift = _t->blockBaselineShift(block);
+		const auto textTop = (textY + baselineShift - _f->fascent).toInt();
+		const auto textHeight = _f->height;
+		if (item.object) {
 			const auto _type = block->type();
-			if (!_p && _lookupX >= x && _lookupX < x + si.width) { // _lookupRequest
+			if (!_p && _lookupX >= x && _lookupX < x + item.width) { // _lookupRequest
 				if (_elisionMiddle) {
 					return false;
 				}
 				if (_lookupLink) {
-					if (_lookupY >= _y + _yDelta && _lookupY < _y + _yDelta + _fontHeight) {
+					if (_lookupY >= _y && _lookupY < _y + _lineHeight) {
 						if (const auto link = lookupLink(block)) {
 							_lookupResult.link = link;
 						}
@@ -809,13 +874,7 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 				}
 				if (_lookupSymbol) {
 					if (_type == TextBlockType::Skip) {
-						if (_paragraphDirection == Qt::RightToLeft) {
-							_lookupResult.symbol = _lineStart;
-							_lookupResult.afterSymbol = false;
-						} else {
-							_lookupResult.symbol = (trimmedLineEnd > _lineStart) ? (trimmedLineEnd - 1) : _lineStart;
-							_lookupResult.afterSymbol = (trimmedLineEnd > _lineStart) ? true : false;
-						}
+						lookupLineEdge(trimmedLineEnd, true);
 						return false;
 					}
 
@@ -838,21 +897,21 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 				&& (_type == TextBlockType::Emoji
 					|| _type == TextBlockType::CustomEmoji)) {
 				if (_elisionMiddle && !paintRightToMiddleElision) {
-					if (leftLineLengthLeft - si.width.toReal() < 0) {
+					if (leftLineLengthLeft - item.width.toReal() < 0) {
 						leftLineLengthLeft = 0;
 						i = -1;
-						lastLeftToMiddleX = (x + si.width);
+						lastLeftToMiddleX = (x + item.width);
 						_p->setPen(*_currentPen);
 						rightLineLengthLeft = std::ceil((x).toReal()) - _x.toReal() - _f->elidew;
 					} else {
-						leftLineLengthLeft -= si.width.toReal();
+						leftLineLengthLeft -= item.width.toReal();
 						leftLineLengthLeft = std::max(0.01, leftLineLengthLeft);
 					}
 				} else if (_elisionMiddle && paintRightToMiddleElision && rightLineLengthLeft) {
 					if (i == 0) {
 						x = _x + _lineWidth;
 					}
-					if (rightLineLengthLeft - si.width.toReal() < 0) {
+					if (rightLineLengthLeft - item.width.toReal() < 0) {
 						rightLineLengthLeft = 0;
 						i = nItems;
 						{
@@ -860,29 +919,76 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 							const auto bigWidth = x - lastLeftToMiddleX;
 							const auto smallWidth = _f->elidew;
 							const auto left = lastLeftToMiddleX;
+							_p->setFont(WithFlags(
+								_t->_st->font,
+								(block->flags()
+									& ~(TextBlockFlag::Subscript
+										| TextBlockFlag::Superscript))));
 							_p->drawText(
 								(left + (bigWidth - smallWidth) / 2).toReal(),
-								textY,
+								textY.toInt(),
 								kQEllipsis);
 						}
 						continue;
 					} else {
-						rightLineLengthLeft -= si.width.toReal();
+						rightLineLengthLeft -= item.width.toReal();
 						rightLineLengthLeft = std::max(0.01, rightLineLengthLeft);
 					}
-					x -= si.width;
+					x -= item.width;
 				}
 				const auto fillSelect = _background.selectActiveBlock
-					? FixedRange{ x, x + si.width }
-					: findSelectEmojiRange(
-						si,
+					? FixedRange{ x, x + item.width }
+					: findSelectObjectRange(
+						item,
 						blockIt,
 						x,
 						_selection);
-				fillSelectRange(fillSelect);
+				CustomEmoji *custom = nullptr;
+				if (_type == TextBlockType::CustomEmoji) {
+					custom = static_cast<const CustomEmojiBlock*>(block)->custom();
+				}
+				const auto vertical = custom
+					? custom->vertical(*_t->_st)
+					: std::nullopt;
+				const auto box = custom
+					? customObjectRect(
+						custom,
+						x,
+						vertical)
+					: QRect();
+				if (custom) {
+					if (marked) {
+						fillMarked(
+							{ x, x + item.width },
+							box.top(),
+							box.height());
+					}
+					if (_background.brush) {
+						fillColorizedBackground(
+							{ x, x + item.width },
+							fillSelect,
+							box.top(),
+							box.height());
+					} else {
+						fillSelectRange(
+							fillSelect,
+							box.top(),
+							box.height());
+					}
+				} else {
+					if (_background.brush) {
+						fillColorizedBackground(
+							{ x, x + item.width },
+							fillSelect,
+							(_y + _yDelta).toInt(),
+							_fontHeight);
+					} else {
+						fillSelectRange(fillSelect);
+					}
+				}
 				if (_highlight) {
-					pushHighlightRange(findSelectEmojiRange(
-						si,
+					pushHighlightRange(findSelectObjectRange(
+						item,
 						blockIt,
 						x,
 						_highlight->range));
@@ -891,7 +997,7 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 				const auto hasSpoiler = _background.spoiler
 					&& (_spoilerOpacity > 0.);
 				const auto fillSpoiler = hasSpoiler
-					? FixedRange{ x, x + si.width }
+					? FixedRange{ x, x + item.width }
 					: FixedRange();
 				const auto opacity = _p->opacity();
 				if (!hasSpoiler || _spoilerOpacity < 1.) {
@@ -899,7 +1005,7 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 						_p->setOpacity(opacity * (1. - _spoilerOpacity));
 					}
 					const auto ex = (x + st::emojiPadding).toInt();
-					const auto ey = _y + _yDelta + emojiY;
+					const auto ey = (_y + _yDelta + emojiY).toInt();
 					if (_type == TextBlockType::Emoji) {
 						Emoji::Draw(
 							*_p,
@@ -907,7 +1013,7 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 							Emoji::GetSizeNormal(),
 							ex,
 							ey);
-					} else {
+					} else if (_type == TextBlockType::CustomEmoji) {
 						const auto custom = static_cast<const CustomEmojiBlock*>(block)->custom();
 						const auto selected = (fillSelect.from <= x)
 							&& (fillSelect.till > x);
@@ -925,11 +1031,33 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 						} else {
 							_customEmojiContext->textColor = color;
 						}
-						_customEmojiContext->position = {
-							ex + _customEmojiSkip,
-							ey + _customEmojiSkip,
-						};
-						custom->paint(*_p, *_customEmojiContext);
+						const auto replacementText = custom->replacementText();
+						const auto semantics = custom->semantics();
+						const auto showFallbackText = !semantics.isRealCustomEmoji
+							&& !replacementText.isEmpty()
+							&& !custom->ready()
+							&& !custom->readyInDefaultState();
+						if (!showFallbackText) {
+							_customEmojiContext->position = vertical
+								? box.topLeft()
+								: QPoint(
+									ex + _customEmojiSkip,
+									ey + _customEmojiSkip);
+							custom->paint(*_p, *_customEmojiContext);
+						}
+						if (showFallbackText) {
+							_p->save();
+							_p->setClipRect(box, Qt::IntersectClip);
+							_p->setPen(((fillSelect.from <= x)
+								&& (fillSelect.till > x))
+								? *_currentPenSelected
+								: *_currentPen);
+							_p->drawText(
+								box,
+								Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+								replacementText);
+							_p->restore();
+						}
 					}
 					if (hasSpoiler) {
 						_p->setOpacity(opacity);
@@ -948,53 +1076,72 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 			//} else if (_p && currentBlock->type() == TextBlockSkip) { // debug
 			//	_p->fillRect(QRect(x.toInt(), _y, currentBlock->width(), static_cast<SkipBlock*>(currentBlock)->height()), QColor(0, 0, 0, 32));
 			}
-			x += si.width;
+			x += item.width;
 			if (paintRightToMiddleElision) {
-				x -= si.width;
+				x -= item.width;
 			}
 			continue;
 		}
 
-		unsigned short *logClusters = e.logClusters(&si);
-		QGlyphLayout glyphs = e.shapedGlyphs(&si);
+		const auto &shaped = shaper.shape(index);
 
-		int itemStart = qMax(lineStart, si.position), itemEnd;
-		int itemLength = e.length(item);
-		int glyphsStart = logClusters[itemStart - si.position], glyphsEnd;
-		if (lineStart + lineLength < si.position + itemLength) {
-			itemEnd = lineStart + lineLength;
-			glyphsEnd = logClusters[itemEnd - si.position];
-		} else {
-			itemEnd = si.position + itemLength;
-			glyphsEnd = si.num_glyphs;
-		}
+		const auto itemStart = std::max(lineStart, item.position);
+		const auto itemEnd = (lineStart + lineLength
+			< item.position + item.length)
+			? (lineStart + lineLength)
+			: (item.position + item.length);
 
-		const auto isSpaceGlyph = [&](int g) {
-			if (!glyphs.attributes[g].dontPrint) {
-				return false;
-			}
-			for (auto p = itemStart; p < itemEnd; ++p) {
-				if (logClusters[p - si.position] == g) {
-					return lineText.at(p).isSpace();
-				}
-			}
-			return false;
+		// Offsets into the item, which is what a shaped item answers about.
+		auto drawFrom = itemStart - item.position;
+		auto drawTill = itemEnd - item.position;
+
+		const auto isSpaceAt = [&](int offset) {
+			return shaped.invisibleAt(offset)
+				&& lineText.at(item.position + offset).isSpace();
 		};
 
-		QFixed itemWidth = 0;
-		for (int g = glyphsStart; g < glyphsEnd; ++g)
-			itemWidth += glyphs.effectiveAdvance(g);
+		auto itemWidth = shaped.width(drawFrom, drawTill);
+
+		// Each half of a middle elision keeps the end of the item that faces
+		// the middle of the line, and which end that is depends on the item's
+		// direction: glyphs are stored in logical order, so the visually left
+		// part of a right-to-left item is its last glyphs. Walking from the
+		// first glyph regardless keeps the wrong end as soon as a half spans
+		// more than one item - it would show neither the beginning nor the end
+		// of the text, but two stretches out of its middle, out of order.
+		// Glyph index each visible letter of the item starts at, so that a cut
+		// lands between letters and not inside one - a glyph at a time used to
+		// leave an orphan matra behind and let the line run past its width.
+		auto letters = QVarLengthArray<int, 64>();
+
+		if (_elisionMiddle) {
+			for (auto pos = drawFrom; pos < drawTill;) {
+				letters.push_back(pos);
+				pos = shaped.cutEnd(pos, drawTill);
+			}
+			letters.push_back(drawTill);
+		}
+		const auto lettersCount = int(letters.size()) - 1;
 
 		if (_elisionMiddle && !paintRightToMiddleElision) {
 			itemWidth = 0;
-			for (int g = glyphsStart; g < glyphsEnd; ++g) {
-				const auto adv = glyphs.effectiveAdvance(g);
+			const auto forward = !rtl;
+			for (int k = 0; k < lettersCount; ++k) {
+				const auto letter = forward ? k : (lettersCount - 1 - k);
+				const auto adv = shaped.width(
+					letters[letter],
+					letters[letter + 1]);
 				if (leftLineLengthLeft - adv.toReal() < 0) {
 					leftLineLengthLeft = 0;
-					if (isSpaceGlyph(g)) {
+					const auto at = forward ? letters[letter] : letters[letter + 1];
+					if (isSpaceAt(at)) {
 						rightLineLengthLeft += _f->spacew;
 					}
-					glyphsEnd = g;
+					if (forward) {
+						drawTill = letters[letter];
+					} else {
+						drawFrom = at;
+					}
 					i = -1;
 					lastLeftToMiddleX = (x + itemWidth);
 					break;
@@ -1010,13 +1157,22 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 			if (i == 0) {
 				x = _x + _lineWidth;
 			}
-			for (int g = glyphsEnd - 1; g >= glyphsStart; --g) {
-				const auto adv = glyphs.effectiveAdvance(g);
+			const auto forward = rtl;
+			for (int k = 0; k < lettersCount; ++k) {
+				const auto letter = forward ? k : (lettersCount - 1 - k);
+				const auto adv = shaped.width(
+					letters[letter],
+					letters[letter + 1]);
 				if (rightLineLengthLeft - adv.toReal() < 0) {
 					rightLineLengthLeft = 0;
-					glyphsStart = std::min(g + 1, glyphsEnd - 1);
+					const auto at = forward ? letters[letter] : letters[letter + 1];
+					if (forward) {
+						drawTill = at;
+					} else {
+						drawFrom = at;
+					}
 					i = nItems;
-					if (isSpaceGlyph(glyphsStart)) {
+					if (isSpaceAt(at)) {
 						x -= _f->spacew;
 					}
 					{
@@ -1024,9 +1180,14 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 						const auto bigWidth = x - itemWidth - lastLeftToMiddleX;
 						const auto smallWidth = _f->elidew;
 						const auto left = lastLeftToMiddleX;
+						_p->setFont(WithFlags(
+							_t->_st->font,
+							(block->flags()
+								& ~(TextBlockFlag::Subscript
+									| TextBlockFlag::Superscript))));
 						_p->drawText(
 							(left + (bigWidth - smallWidth) / 2).toReal(),
-							textY,
+							textY.toInt(),
 							kQEllipsis);
 					}
 					break;
@@ -1039,12 +1200,13 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 			x -= itemWidth;
 		}
 
+
 		if (!_p && _lookupX >= x && _lookupX < x + itemWidth) { // _lookupRequest
 			if (_elisionMiddle) {
 				return false;
 			}
 			if (_lookupLink) {
-				if (_lookupY >= _y + _yDelta && _lookupY < _y + _yDelta + _fontHeight) {
+				if (_lookupY >= textTop && _lookupY < textTop + textHeight) {
 					if (const auto link = lookupLink(block)) {
 						_lookupResult.link = link;
 					}
@@ -1052,89 +1214,71 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 			}
 			_lookupResult.uponSymbol = true;
 			if (_lookupSymbol) {
-				QFixed tmpx = rtl ? (x + itemWidth) : x;
-				for (int ch = 0, g, itemL = itemEnd - itemStart; ch < itemL;) {
-					g = logClusters[itemStart - si.position + ch];
-					QFixed gwidth = glyphs.effectiveAdvance(g);
-					// ch2 - glyph end, ch - glyph start, (ch2 - ch) - how much chars it takes
-					int ch2 = ch + 1;
-					while ((ch2 < itemL) && (g == logClusters[itemStart - si.position + ch2])) {
-						++ch2;
-					}
-					for (int charsCount = (ch2 - ch); ch < ch2; ++ch) {
-						QFixed shift1 = QFixed(2 * (charsCount - (ch2 - ch)) + 2) * gwidth / QFixed(2 * charsCount),
-							shift2 = QFixed(2 * (charsCount - (ch2 - ch)) + 1) * gwidth / QFixed(2 * charsCount);
-						if ((rtl && _lookupX >= tmpx - shift1) ||
-							(!rtl && _lookupX < tmpx + shift1)) {
-							_lookupResult.symbol = _localFrom + itemStart + ch;
-							if ((rtl && _lookupX >= tmpx - shift2) ||
-								(!rtl && _lookupX < tmpx + shift2)) {
-								_lookupResult.afterSymbol = false;
-							} else {
-								_lookupResult.afterSymbol = true;
-							}
-							return false;
-						}
-					}
-					if (rtl) {
-						tmpx -= gwidth;
-					} else {
-						tmpx += gwidth;
-					}
-				}
-				if (itemEnd > itemStart) {
-					_lookupResult.symbol = _localFrom + itemEnd - 1;
-					_lookupResult.afterSymbol = true;
-				} else {
-					_lookupResult.symbol = _localFrom + itemStart;
-					_lookupResult.afterSymbol = false;
-				}
+				const auto hit = shaped.hitTest(
+					_lookupX - x,
+					drawFrom,
+					drawTill);
+				_lookupResult.symbol = _localFrom
+					+ item.position
+					+ hit.offset;
+				_lookupResult.afterSymbol = hit.after;
 			}
 			return false;
 		} else if (_p) {
-			QTextItemInt gf;
-			gf.glyphs = glyphs.mid(glyphsStart, glyphsEnd - glyphsStart);
-			gf.f = &e.fnt;
-			gf.chars = e.layoutData->string.unicode() + itemStart;
-			gf.num_chars = itemEnd - itemStart;
-			gf.fontEngine = e.fontEngine(si);
-			gf.logClusters = logClusters + itemStart - si.position;
-			gf.width = itemWidth;
-			gf.justified = false;
-			InitTextItemWithScriptItem(gf, si);
+			const auto drawGlyphs = [&](QPointF at) {
+				shaped.draw(*_p, at, drawFrom, drawTill, _drawFont);
+			};
 
 			const auto itemRange = FixedRange{ x, x + itemWidth };
 			auto selectedRect = QRect();
 			auto fillSelect = itemRange;
 			if (!_background.selectActiveBlock) {
 				fillSelect = findSelectTextRange(
-					si,
-					itemStart,
-					itemEnd,
+					item,
+					shaped,
+					drawFrom,
+					drawTill,
 					x,
 					itemWidth,
-					gf,
 					_selection);
 				const auto from = fillSelect.from.toInt();
 				selectedRect = QRect(
 					from,
-					_y + _yDelta,
+					textTop,
 					fillSelect.till.toInt() - from,
-					_fontHeight);
+					textHeight);
 			}
 			const auto hasSelected = !fillSelect.empty();
 			const auto hasNotSelected = (fillSelect.from != itemRange.from)
 				|| (fillSelect.till != itemRange.till);
-			fillSelectRange(fillSelect);
+			if (marked) {
+				fillMarked(itemRange, textTop, textHeight);
+			}
+			if (_background.brush) {
+				fillColorizedBackground(
+					itemRange,
+					fillSelect,
+					textTop,
+					textHeight);
+			} else {
+				fillSelectRange(fillSelect, textTop, textHeight);
+			}
+			if (i == nItems - 1) {
+				// With the glyphs of the last item, not after them: the gap
+				// this fills is where that item's last glyph reaches past its
+				// advance, so a fill that came later would paint over the ink
+				// it is there to sit behind.
+				fillSelectTillLineEnd(x + itemWidth);
+			}
 
 			if (_highlight) {
 				pushHighlightRange(findSelectTextRange(
-					si,
-					itemStart,
-					itemEnd,
+					item,
+					shaped,
+					drawFrom,
+					drawTill,
 					x,
 					itemWidth,
-					gf,
 					_highlight->range));
 			}
 			const auto hasSpoiler = _background.spoiler
@@ -1166,48 +1310,46 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 				} else if (hasSpoiler && !isElidedItem) {
 					_p->setOpacity(opacity * (1. - _spoilerOpacity));
 				}
+				const auto position = QPointF(
+					x.toReal(),
+					(textY + baselineShift).toReal());
 				if (Q_UNLIKELY(hasSelected)) {
 					if (Q_UNLIKELY(hasNotSelected)) {
-						// There is a bug in retina QPainter clipping stack.
-						// You can see glitches in rendering in such text:
-						// aA
-						// Aa
-						// Where selection is both 'A'-s.
-						// I can't debug it right now, this is a workaround.
-#ifdef Q_OS_MAC
+						// The item is drawn twice, once clipped to the part
+						// that is selected and once to what is left of it.
+						// Both clips intersect into whatever is already set,
+						// so the second one only has to name this item instead
+						// of standing in for everything outside the selection,
+						// and save/restore puts the clip back as it was rather
+						// than rebuilding it from clipRegion().
+						const auto outer = QRect(
+							QPoint(
+								x.toInt() - _lineHeight,
+								_y - _lineHeight),
+							QPoint(
+								(x + itemWidth).toInt() + _lineHeight,
+								_y + 2 * _lineHeight));
+
 						_p->save();
-#endif // Q_OS_MAC
-						const auto clippingEnabled = _p->hasClipping();
-						const auto clippingRegion = _p->clipRegion();
 						_p->setClipRect(selectedRect, Qt::IntersectClip);
 						_p->setPen(*_currentPenSelected);
-						_p->drawTextItem(QPointF(x.toReal(), textY), gf);
-						const auto externalClipping = clippingEnabled
-							? clippingRegion
-							: QRegion(QRect(
-								(_x - _lineWidth).toInt(),
-								_y - _lineHeight,
-								(_x + 2 * _lineWidth).toInt(),
-								_y + 2 * _lineHeight));
-						_p->setClipRegion(externalClipping - selectedRect);
-						_p->setPen(*_currentPen);
-						_p->drawTextItem(QPointF(x.toReal(), textY), gf);
-#ifdef Q_OS_MAC
+						drawGlyphs(position);
 						_p->restore();
-#else // Q_OS_MAC
-						if (clippingEnabled) {
-							_p->setClipRegion(clippingRegion);
-						} else {
-							_p->setClipping(false);
-						}
-#endif // Q_OS_MAC
+
+						_p->save();
+						_p->setClipRegion(
+							QRegion(outer) - selectedRect,
+							Qt::IntersectClip);
+						_p->setPen(*_currentPen);
+						drawGlyphs(position);
+						_p->restore();
 					} else {
 						_p->setPen(*_currentPenSelected);
-						_p->drawTextItem(QPointF(x.toReal(), textY), gf);
+						drawGlyphs(position);
 					}
 				} else {
 					_p->setPen(*_currentPen);
-					_p->drawTextItem(QPointF(x.toReal(), textY), gf);
+					drawGlyphs(position);
 				}
 				if (complexClipping) {
 					if (complexClippingEnabled) {
@@ -1234,16 +1376,25 @@ bool Renderer::drawLine(uint16 lineEnd, Blocks::const_iterator blocksEnd) {
 			x -= itemWidth;
 		}
 	}
+	if (!_p && !_elisionMiddle) {
+		// Nothing on the line took the point, so it landed between where the
+		// items ended and where the line is wide enough to be past: the line
+		// width counts the last word's right bearing and the items do not.
+		// A pixel there belongs at the end of the line, like a point past it,
+		// and used to resolve to the very start of the text instead.
+		lookupLineEdge(lineEnd, true);
+	}
+	fillSelectTillLineEnd(x);
 	fillRectsFromRanges();
 	return !_elidedLine;
 }
 
-FixedRange Renderer::findSelectEmojiRange(
-		const QScriptItem &si,
+FixedRange Renderer::findSelectObjectRange(
+		const Item &item,
 		std::vector<Block>::const_iterator blockIt,
-		QFixed x,
+		Fixed x,
 		TextSelection selection) const {
-	if (_localFrom + si.position >= selection.to) {
+	if (_localFrom + item.position >= selection.to) {
 		return {};
 	}
 	auto chFrom = _str + _t->blockPosition(blockIt);
@@ -1252,62 +1403,63 @@ FixedRange Renderer::findSelectEmojiRange(
 		--chTo;
 	}
 
-	if (_localFrom + si.position >= selection.from) {
-		return { x, x + si.width };
+	if (_localFrom + item.position >= selection.from) {
+		return { x, x + item.width };
 	}
 	return {};
 }
 
 FixedRange Renderer::findSelectTextRange(
-		const QScriptItem &si,
-		int itemStart,
-		int itemEnd,
-		QFixed x,
-		QFixed itemWidth,
-		const QTextItemInt &gf,
+		const Item &item,
+		const ShapedItem &shaped,
+		int drawFrom,
+		int drawTill,
+		Fixed x,
+		Fixed itemWidth,
 		TextSelection selection) const {
+	const auto itemStart = item.position + drawFrom;
+	const auto itemEnd = item.position + drawTill;
 	if (_localFrom + itemStart >= selection.to
 		|| _localFrom + itemEnd <= selection.from) {
 		return {};
 	}
 	auto selX = x;
 	auto selWidth = itemWidth;
-	const auto rtl = (si.analysis.bidiLevel % 2);
+	const auto rtl = item.rtl();
 	if (_localFrom + itemStart < selection.from
 		|| _localFrom + itemEnd > selection.to) {
 		selWidth = 0;
-		const auto itemL = itemEnd - itemStart;
+		const auto itemL = drawTill - drawFrom;
 		const auto selStart = std::max(
 			selection.from - (_localFrom + itemStart),
 			0);
 		const auto selEnd = std::min(
 			selection.to - (_localFrom + itemStart),
 			itemL);
-		const auto lczero = gf.logClusters[0];
-		for (int ch = 0, g; ch < selEnd;) {
-			g = gf.logClusters[ch];
-			const auto gwidth = gf.glyphs.effectiveAdvance(g - lczero);
-			// ch2 - glyph end, ch - glyph start, (ch2 - ch) - how much chars it takes
-			int ch2 = ch + 1;
-			while ((ch2 < itemL) && (g == gf.logClusters[ch2])) {
-				++ch2;
-			}
+		for (auto ch = 0; ch < selEnd;) {
+			// ch2 - cluster end, ch - cluster start, the letters in between
+			// are drawn as one glyph and share its width.
+			const auto ch2 = shaped.clusterEnd(drawFrom + ch, drawTill)
+				- drawFrom;
+			const auto gwidth = shaped.width(drawFrom + ch, drawFrom + ch2);
 			if (ch2 <= selStart) {
 				selX += gwidth;
 			} else if (ch >= selStart && ch2 <= selEnd) {
 				selWidth += gwidth;
 			} else {
-				int sStart = ch, sEnd = ch2;
+				auto sStart = ch, sEnd = ch2;
 				if (ch < selStart) {
 					sStart = selStart;
-					selX += QFixed(sStart - ch) * gwidth / QFixed(ch2 - ch);
+					selX += Fixed(sStart - ch) * gwidth / Fixed(ch2 - ch);
 				}
 				if (ch2 >= selEnd) {
 					sEnd = selEnd;
-					selWidth += QFixed(sEnd - sStart) * gwidth / QFixed(ch2 - ch);
+					selWidth += Fixed(sEnd - sStart)
+						* gwidth
+						/ Fixed(ch2 - ch);
 					break;
 				}
-				selWidth += QFixed(sEnd - sStart) * gwidth / QFixed(ch2 - ch);
+				selWidth += Fixed(sEnd - sStart) * gwidth / Fixed(ch2 - ch);
 			}
 			ch = ch2;
 		}
@@ -1318,12 +1470,24 @@ FixedRange Renderer::findSelectTextRange(
 }
 
 void Renderer::fillSelectRange(FixedRange range) {
+	fillSelectRange(range, (_y + _yDelta).toInt(), _fontHeight);
+}
+
+void Renderer::fillSelectRange(FixedRange range, int top, int height) {
 	if (range.empty()) {
 		return;
 	}
+
+	const auto defaultLineTop = _y + _lineAscent - _t->_st->font->fascent;
+	const auto defaultLineBottom = defaultLineTop + _t->_st->font->height;
+	const auto bottom = std::max(top + height, defaultLineBottom.toInt());
+
+	top = std::min(top, defaultLineTop.toInt());
+	height = bottom - top;
+
 	const auto left = range.from.toInt();
 	const auto width = range.till.toInt() - left;
-	_p->fillRect(left, _y + _yDelta, width, _fontHeight, _palette->selectBg);
+	_p->fillRect(left, top, width, height, _palette->selectBg);
 }
 
 void Renderer::pushHighlightRange(FixedRange range) {
@@ -1372,7 +1536,8 @@ void Renderer::fillRectsFromRanges(
 		return;
 	}
 	auto lastTill = ranges.front().from.toInt() - 1;
-	const auto y = _y + _yDelta;
+	const auto y = (_y + _yDelta).toInt();
+	const auto height = _fontHeight;
 	for (const auto &range : ranges) {
 		auto from = range.from.toInt();
 		auto till = range.till.toInt();
@@ -1380,9 +1545,9 @@ void Renderer::fillRectsFromRanges(
 			auto &last = rects.back();
 			from = std::min(from, last.x());
 			till = std::max(till, last.x() + last.width());
-			last = { from, y, till - from, _fontHeight };
+			last = { from, y, till - from, height };
 		} else {
-			rects.push_back({ from, y, till - from, _fontHeight });
+			rects.push_back({ from, y, till - from, height });
 		}
 		lastTill = till;
 	}
@@ -1420,8 +1585,8 @@ void Renderer::paintSpoilerRects(
 	if (rects.empty()) {
 		return;
 	}
-	const auto frame = _spoilerCache->lookup(color->c)->frame(index);
 	if (_spoilerCache) {
+		const auto frame = _spoilerCache->lookup(color->c)->frame(index);
 		for (const auto &rect : rects) {
 			Ui::FillSpoilerRect(*_p, rect, frame, -rect.topLeft());
 		}
@@ -1472,6 +1637,7 @@ const AbstractBlock *Renderer::markBlockForElisionGetEnd(int blockIndex) {
 			.flags = (*_elideSavedBlock)->flags(),
 			.linkIndex = (*_elideSavedBlock)->linkIndex(),
 			.colorIndex = (*_elideSavedBlock)->colorIndex(),
+			.bgIndex = (*_elideSavedBlock)->bgIndex(),
 		});
 	}
 	_indexOfElidedBlock = blockIndex;
@@ -1482,19 +1648,10 @@ const AbstractBlock *Renderer::markBlockForElisionGetEnd(int blockIndex) {
 }
 
 void Renderer::setElideBidi(int elideStart) {
-	const auto elideLength = kQEllipsis.size();
-	const auto newParLength = elideStart + elideLength - _paragraphStart;
-	if (newParLength > _paragraphAnalysis.size()) {
-		_paragraphAnalysis.resize(newParLength);
-	}
-	const auto bidiLevel = (newParLength > elideLength)
-		? _paragraphAnalysis[newParLength - elideLength - 1].bidiLevel
-		: (_paragraphDirection == Qt::RightToLeft)
-		? 1
-		: 0;
-	for (auto i = elideLength; i > 0; --i) {
-		_paragraphAnalysis[newParLength - i].bidiLevel = bidiLevel;
-	}
+	_paragraph.elide(
+		elideStart - _paragraphStart,
+		kQEllipsis.size(),
+		(_paragraphDirection == Qt::RightToLeft));
 }
 
 void Renderer::prepareElidedLine(
@@ -1504,74 +1661,74 @@ void Renderer::prepareElidedLine(
 		const AbstractBlock *&endBlock,
 		int recursed) {
 	_f = _t->_st->font;
-	auto engine = StackEngine(
+	auto shaper = LineShaper(
 		_t,
+		_paragraph,
 		_localFrom,
 		lineText,
-		gsl::span(_paragraphAnalysis).subspan(_localFrom - _paragraphStart),
 		_lineStartBlock,
 		_blocksSize);
-	auto &e = engine.wrapped();
+
 	_wLeft = _lineWidth
 		- _lineStartPadding
 		- _quotePadding.left()
 		- _quotePadding.right();
 
-	const auto firstItem = e.findItem(lineStart);
-	const auto lastItem = e.findItem(lineStart + lineLength - 1);
+	const auto firstItem = shaper.findItem(lineStart);
+	const auto lastItem = shaper.findItem(lineStart + lineLength - 1);
 	const auto nItems = (firstItem >= 0 && lastItem >= firstItem)
 		? (lastItem - firstItem + 1)
 		: 0;
 	auto elisionWidth = _t->_st->font->elidew;
-	for (auto i = 0; i < nItems; ++i) {
-		const auto blockIt = engine.shapeGetBlock(firstItem + i);
-		const auto block = blockIt->get();
-		const auto blockIndex = int(blockIt - begin(_t->_blocks));
+	if (nItems) {
+		shaper.shapeRange(firstItem, lastItem);
+	}
+	const auto &items = shaper.items();
+	for (auto i = 0; i != nItems; ++i) {
+		const auto &item = items[i];
+		const auto blockIndex = item.blockIndex;
+		const auto block = _t->_blocks[blockIndex].get();
 		const auto nextBlock = (blockIndex + 1 < _blocksSize)
 			? _t->_blocks[blockIndex + 1].get()
 			: nullptr;
 		const auto font = WithFlags(_t->_st->font, block->flags());
 		elisionWidth = font->elidew;
-		auto &si = e.layoutData->items[firstItem + i];
 		const auto _type = block->type();
 		if (_type == TextBlockType::Emoji
 			|| _type == TextBlockType::CustomEmoji
 			|| _type == TextBlockType::Skip
 			|| _type == TextBlockType::Newline) {
-			if (_wLeft < elisionWidth + si.width) {
+			if (_wLeft < elisionWidth + item.width) {
 				_wLeft -= elisionWidth;
 				prepareElisionAt(lineText, lineLength, block->position());
 				endBlock = markBlockForElisionGetEnd(blockIndex);
 				return;
 			}
-			_wLeft -= si.width;
+			_wLeft -= item.width;
 		} else if (_type == TextBlockType::Text) {
-			unsigned short *logClusters = e.logClusters(&si);
-			QGlyphLayout glyphs = e.shapedGlyphs(&si);
+			const auto &shaped = shaper.shape(i);
+			const auto itemStart = std::max(lineStart, item.position);
+			const auto itemEnd = (lineStart + lineLength
+				< item.position + item.length)
+				? (lineStart + lineLength)
+				: (item.position + item.length);
+			const auto drawFrom = itemStart - item.position;
+			const auto drawTill = itemEnd - item.position;
 
-			int itemStart = qMax(lineStart, si.position), itemEnd;
-			int itemLength = e.length(firstItem + i);
-			int glyphsStart = logClusters[itemStart - si.position], glyphsEnd;
-			if (lineStart + lineLength < si.position + itemLength) {
-				itemEnd = lineStart + lineLength;
-				glyphsEnd = logClusters[itemEnd - si.position];
-			} else {
-				itemEnd = si.position + itemLength;
-				glyphsEnd = si.num_glyphs;
-			}
-
-			for (auto g = glyphsStart; g < glyphsEnd; ++g) {
-				auto adv = glyphs.effectiveAdvance(g);
+			// A whole visible letter at a time, so the ellipsis never replaces
+			// half of one - see the elision in drawLine() for the same reason.
+			for (auto offset = drawFrom; offset < drawTill;) {
+				const auto till = shaped.cutEnd(offset, drawTill);
+				const auto adv = shaped.width(offset, till);
+				const auto pos = item.position + offset;
 				if (_wLeft < elisionWidth + adv) {
 					_wLeft -= elisionWidth;
 
-					auto pos = itemStart;
-					while (pos < itemEnd && logClusters[pos - si.position] < g) {
-						++pos;
-					}
-
 					if (lineText.size() <= pos || recursed > 3) {
-						prepareElisionAt(lineText, lineLength, _localFrom + pos);
+						prepareElisionAt(
+							lineText,
+							lineLength,
+							_localFrom + pos);
 						endBlock = markBlockForElisionGetEnd(blockIndex);
 						return;
 					}
@@ -1579,11 +1736,17 @@ void Renderer::prepareElidedLine(
 					lineLength = _localFrom + pos - _lineStart;
 					_blocksSize = blockIndex + 1;
 					endBlock = nextBlock;
-					prepareElidedLine(lineText, lineStart, lineLength, endBlock, recursed + 1);
+					prepareElidedLine(
+						lineText,
+						lineStart,
+						lineLength,
+						endBlock,
+						recursed + 1);
 					return;
 				} else {
 					_wLeft -= adv;
 				}
+				offset = till;
 			}
 		}
 	}
@@ -1591,7 +1754,7 @@ void Renderer::prepareElidedLine(
 	_wLeft -= elisionWidth;
 
 	const auto elideStart = _localFrom + lineText.size();
-	auto blockIndex = engine.blockIndex(lineText.size() - 1);
+	auto blockIndex = shaper.blockIndex(lineText.size() - 1);
 	for (; blockIndex + 1 < _blocksSize && _t->_blocks[blockIndex]->position() < elideStart; ++blockIndex) {
 	}
 	prepareElisionAt(lineText, lineLength, elideStart);
@@ -1608,7 +1771,7 @@ void Renderer::prepareElisionAt(
 		uint16 position) {
 	lineText = lineText.mid(0, position - _localFrom) + kQEllipsis;
 	lineLength = position + kQEllipsis.size() - _lineStart;
-	_selection.to = qMin(_selection.to, position);
+	_selection.to = std::min(_selection.to, position);
 	setElideBidi(position);
 }
 
@@ -1619,7 +1782,6 @@ void Renderer::restoreAfterElided() {
 }
 
 void Renderer::applyBlockProperties(
-		QTextEngine &e,
 		not_null<const AbstractBlock*> block) {
 	const auto flags = block->flags();
 	const auto usedFont = [&] {
@@ -1637,14 +1799,13 @@ void Renderer::applyBlockProperties(
 		}
 		return _t->_st->font;
 	}();
-	const auto newFont = WithFlags(usedFont, flags);
+	const auto newFont = WithFlags(usedFont, block->flags());
 	if (_f != newFont) {
 		_f = newFont;
 		const auto use = (_f->family() == _t->_st->font->family())
 			? WithFlags(_t->_st->font, flags, _f->flags())
 			: _f;
-		e.fnt = use->f;
-		e.resetFontEngineCache();
+		_drawFont = use->f;
 	}
 	if (_p) {
 		const auto flags = block->flags();
@@ -1679,6 +1840,11 @@ void Renderer::applyBlockProperties(
 				_currentPen = &_originalPen;
 				_currentPenSelected = &_originalPenSelected;
 			}
+			if (const auto bgIndex = block->bgIndex()
+				; bgIndex && (bgIndex <= _colors.size())) {
+				_background.brush = _colors[bgIndex - 1].bg;
+				_background.brushSelected = _colors[bgIndex - 1].bgSelected;
+			}
 		} else if (isMono) {
 			_currentPen = &_palette->monoFg->p;
 			_currentPenSelected = &_palette->selectMonoFg->p;
@@ -1712,15 +1878,32 @@ ClickHandlerPtr Renderer::lookupLink(const AbstractBlock *block) const {
 			|| !_t->_extended) {
 			return nullptr;
 		}
-		const auto customEmoji = _t->_extended->customEmoji.get();
-		if (!customEmoji || !customEmoji->link) {
+		const auto customEmoji = _t->_extended->customEmoji;
+		if (!customEmoji) {
 			return nullptr;
 		}
 		const auto customBlock = static_cast<const CustomEmojiBlock*>(block);
-		customEmoji->entityData = customBlock->custom()->entityData();
-		if (customEmoji->predicate
-			&& !customEmoji->predicate(customEmoji->entityData)) {
+		const auto custom = customBlock->custom();
+		if (!custom->semantics().allowCustomEmojiClick) {
 			return nullptr;
+		}
+		const auto entityData = custom->entityData();
+		if (customEmoji->predicate
+			&& !customEmoji->predicate(entityData)) {
+			return nullptr;
+		}
+		const auto same = customEmoji->link
+			&& (customEmoji->entityData == entityData);
+		if (customEmoji->link
+			&& ClickHandler::getPressed() == customEmoji->link) {
+			customEmoji->pressedLink = customEmoji->link;
+			return same ? customEmoji->link : CustomEmojiMismatchLink();
+		}
+		if (!same) {
+			customEmoji->entityData = entityData;
+			customEmoji->link = std::make_shared<CustomEmojiClickHandler>(
+				customEmoji,
+				entityData);
 		}
 		return customEmoji->link;
 	}

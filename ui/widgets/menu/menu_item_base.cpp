@@ -8,11 +8,20 @@
 
 #include "ui/widgets/menu/menu.h"
 
+#include <QtGui/QtEvents>
+
 namespace Ui::Menu {
 
-ItemBase::ItemBase(not_null<Menu *> parent, const style::Menu &st) : RippleButton(parent, st.ripple), _menu(parent) {}
+ItemBase::ItemBase(
+	not_null<Menu*> parent,
+	const style::Menu &st)
+: RippleButton(parent, st.ripple)
+, _menu(parent) {
+}
 
-void ItemBase::setSelected(bool selected, TriggeredSource source) {
+void ItemBase::setSelected(
+		bool selected,
+		TriggeredSource source) {
 	if (selected && !isEnabled()) {
 		return;
 	}
@@ -29,29 +38,35 @@ void ItemBase::setSelected(bool selected, TriggeredSource source) {
 	}
 }
 
-bool ItemBase::isSelected() const { return _selected.current(); }
-
-rpl::producer<CallbackData> ItemBase::selects() const {
-	return _selected.changes() |
-		rpl::map(
-			   [=](bool selected) -> CallbackData
-			   {
-				   return {
-					   action(),
-					   y(),
-					   _lastTriggeredSource,
-					   _index,
-					   selected,
-					   _preventClose,
-				   };
-			   });
+bool ItemBase::isSelected() const {
+	return _selected.current();
 }
 
-TriggeredSource ItemBase::lastTriggeredSource() const { return _lastTriggeredSource; }
+rpl::producer<CallbackData> ItemBase::selects() const {
+	return _selected.changes(
+	) | rpl::map([=](bool selected) -> CallbackData {
+		return {
+			action(),
+			y(),
+			_lastTriggeredSource,
+			_index,
+			selected,
+			_preventClose,
+		};
+	});
+}
 
-int ItemBase::index() const { return _index; }
+TriggeredSource ItemBase::lastTriggeredSource() const {
+	return _lastTriggeredSource;
+}
 
-void ItemBase::setIndex(int index) { _index = index; }
+int ItemBase::index() const {
+	return _index;
+}
+
+void ItemBase::setIndex(int index) {
+	_index = index;
+}
 
 void ItemBase::setClicked(TriggeredSource source) {
 	if (isEnabled()) {
@@ -61,78 +76,109 @@ void ItemBase::setClicked(TriggeredSource source) {
 }
 
 rpl::producer<CallbackData> ItemBase::clicks() const {
-	return rpl::merge(AbstractButton::clicks() | rpl::to_empty, _clicks.events()) |
-		rpl::filter([=] { return isEnabled() && !AbstractButton::isDisabled(); }) |
-		rpl::map(
-			   [=]() -> CallbackData
-			   {
-				   return {
-					   action(),
-					   y(),
-					   _lastTriggeredSource,
-					   _index,
-					   true,
-					   _preventClose,
-				   };
-			   });
+	return rpl::merge(
+		AbstractButton::clicks() | rpl::to_empty,
+		_clicks.events()
+	) | rpl::filter([=] {
+		return isEnabled() && !AbstractButton::isDisabled();
+	}) | rpl::map([=]() -> CallbackData {
+		return {
+			action(),
+			y(),
+			_lastTriggeredSource,
+			_index,
+			true,
+			_preventClose,
+		};
+	});
 }
 
-rpl::producer<int> ItemBase::minWidthValue() const { return _minWidth.value(); }
+rpl::producer<int> ItemBase::minWidthValue() const {
+	return _minWidth.value();
+}
 
-int ItemBase::minWidth() const { return _minWidth.current(); }
+int ItemBase::minWidth() const {
+	return _minWidth.current();
+}
 
 void ItemBase::fitToMenuWidth() {
-	_menu->widthValue() |
-		rpl::on_next(
-			[=](int w)
-			{
-				if (w > 0) {
-					resize(w, contentHeight());
-				}
-			},
-			lifetime());
+	_menu->widthValue() | rpl::on_next([=](int w) {
+		if (w > 0) {
+			resize(w, contentHeight());
+		}
+	}, lifetime());
 }
 
-void ItemBase::setMinWidth(int w) { _minWidth = w; }
+void ItemBase::setMinWidth(int w) {
+	_minWidth = w;
+}
 
-void ItemBase::setPreventClose(bool prevent) { _preventClose = prevent; }
+void ItemBase::setPreventClose(bool prevent) {
+	_preventClose = prevent;
+}
 
-bool ItemBase::preventClose() const { return _preventClose; }
+bool ItemBase::preventClose() const {
+	return _preventClose;
+}
 
-void ItemBase::finishAnimating() { RippleButton::finishAnimating(); }
+void ItemBase::finishAnimating() {
+	RippleButton::finishAnimating();
+}
 
-void ItemBase::enableMouseSelecting() { enableMouseSelecting(this); }
+void ItemBase::enableMouseSelecting() {
+	enableMouseSelecting(this);
+}
 
-void ItemBase::enableMouseSelecting(not_null<RpWidget *> widget) {
-	widget->events() |
-		rpl::on_next(
-			[=](not_null<QEvent *> e)
-			{
-				const auto type = e->type();
-				if (((type == QEvent::Leave) || (type == QEvent::Enter) || (type == QEvent::MouseMove)) &&
-					action()->isEnabled()) {
-					setSelected(e->type() != QEvent::Leave);
-				} else if ((type == QEvent::MouseButtonRelease) && isEnabled() && isSelected()) {
-					const auto point = mapFromGlobal(QCursor::pos());
-					if (!rect().contains(point)) {
-						setSelected(false);
-					}
-				}
-			},
-			lifetime());
+void ItemBase::enableMouseSelecting(not_null<RpWidget*> widget) {
+	widget->events(
+	) | rpl::on_next([=](not_null<QEvent*> e) {
+		const auto type = e->type();
+		if (((type == QEvent::Leave)
+			|| (type == QEvent::Enter)
+			|| (type == QEvent::MouseMove)) && action()->isEnabled()) {
+			const auto leave = (type == QEvent::Leave);
+			if (!leave) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+				_menu->setLastMouseGlobal(static_cast<QSinglePointEvent*>(
+					e.get())->globalPosition().toPoint());
+#else // Qt >= 6.0.0
+				_menu->setLastMouseGlobal((type == QEvent::Enter)
+					? static_cast<QEnterEvent*>(e.get())->globalPos()
+					: static_cast<QMouseEvent*>(e.get())->globalPos());
+#endif // Qt < 6.0.0
+			}
+			if (!_menu->mouseSelectionFrozen()) {
+				setSelected(!leave);
+			}
+		} else if ((type == QEvent::MouseButtonRelease)
+			&& isEnabled()
+			&& isSelected()) {
+			const auto point = mapFromGlobal(QCursor::pos());
+			if (!rect().contains(point)) {
+				setSelected(false);
+			}
+		}
+	}, lifetime());
 }
 
 void ItemBase::setActionTriggered(Fn<void()> callback) {
 	if (callback) {
-		_connection = QObject::connect(action(), &QAction::triggered, std::move(callback));
+		_connection = QObject::connect(
+			action(),
+			&QAction::triggered,
+			std::move(callback));
 	} else {
 		_connection.reset();
 	}
 }
 
-void ItemBase::keyPressEvent(QKeyEvent *e) { e->ignore(); }
+void ItemBase::keyPressEvent(QKeyEvent *e) {
+	e->ignore();
+}
 
-void ItemBase::keyReleaseEvent(QKeyEvent *e) { e->ignore(); }
+void ItemBase::keyReleaseEvent(QKeyEvent *e) {
+	e->ignore();
+}
 
 void ItemBase::mousePressEvent(QMouseEvent *e) {
 	if (!_menu->hasMouseMoved(e->globalPos())) {
@@ -167,7 +213,10 @@ void ItemBase::mouseReleaseEvent(QMouseEvent *e) {
 	}
 #endif // Q_OS_UNIX
 	const auto isInRect = rect().contains(e->pos());
-	if (isInRect && isEnabled() && e->button() == Qt::LeftButton && !wasPressed) {
+	if (isInRect
+		&& isEnabled()
+		&& e->button() == Qt::LeftButton
+		&& !wasPressed) {
 		//
 		setClicked(TriggeredSource::Mouse);
 		return;
